@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Product Filter
 // @namespace    http://tampermonkey.net/
-// @version      2.5.8
+// @version      2.5.9
 // @description  Filter Alza.cz products by minimum coupon/benefit/AlzaPlus+/Black Friday discount % and keywords, with bulk page loading, auto-scroll, and sorting
 // @author       Filip J. & Tomi
 // @match        https://www.alza.cz/*
@@ -14,7 +14,7 @@
     'use strict';
 
     // ─── Constants ───────────────────────────────────────────────────────────────
-    const CURRENT_VERSION = '2.5.8';
+    const CURRENT_VERSION = '2.5.9';
     const RAW_URL = 'https://raw.githubusercontent.com/RouSkiSroup/productFilter/main/product-filter.user.js';
     const PRODUCT_SELECTOR = '.box.browsingitem.js-box';
     const STORAGE = {
@@ -259,8 +259,11 @@
 
         /* ── Real combined discount badge ── */
         .pf-real-badge {
-            display: inline-block;
-            margin-top: 4px;
+            display: block;
+            width: fit-content;
+            max-width: 100%;
+            box-sizing: border-box;
+            margin: 4px 0 2px;
             padding: 2px 7px;
             border-radius: 6px;
             background: linear-gradient(135deg, #4f46e5, #7c3aed);
@@ -468,8 +471,8 @@
             && (hasCoupon || (badgeDiscount !== null && Math.abs(bestDiscount - badgeDiscount) >= 2));
         if (!shouldShow) return;
 
-        const target = product.querySelector('.price__price-box-wrapper, .price');
-        if (!target || target.querySelector('.pf-real-badge')) return;
+        const priceEl = product.querySelector('.price') || product.querySelector('.price__price-box-wrapper');
+        if (!priceEl || product.querySelector('.pf-real-badge')) return;
 
         const effectivePrice = getEffectivePrice(product);
         const badge = document.createElement('div');
@@ -477,7 +480,7 @@
         badge.textContent = effectivePrice > 0
             ? `Reálně −${bestDiscount} % (${formatPrice(effectivePrice)})`
             : `Reálně −${bestDiscount} %`;
-        target.appendChild(badge);
+        priceEl.after(badge);
     }
 
     // Returns the best available discount % for a product card, or null if none.
