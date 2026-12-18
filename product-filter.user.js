@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Product Filter
 // @namespace    http://tampermonkey.net/
-// @version      2.5.4
+// @version      2.5.5
 // @description  Filter Alza.cz products by minimum coupon/benefit/AlzaPlus+/Black Friday discount %, with bulk page loading, auto-scroll, and effective coupon price sorting
 // @author       Filip J. & Tomi
 // @match        https://www.alza.cz/*
@@ -14,8 +14,9 @@
     'use strict';
 
     // ─── Constants ───────────────────────────────────────────────────────────────
-    const CURRENT_VERSION = '2.5.4';
+    const CURRENT_VERSION = '2.5.5';
     const RAW_URL = 'https://raw.githubusercontent.com/RouSkiSroup/productFilter/main/product-filter.user.js';
+    const PRODUCT_SELECTOR = '.box.browsingitem.js-box';
     const STORAGE = {
         minDiscount:   'pf_min_discount',
         filterEnabled: 'pf_filter_enabled',
@@ -35,6 +36,8 @@
     let stopRequested    = false;
     let currentLoadedPages = 0;
     let isSorting        = false;
+    const discountCache    = new WeakMap();
+    const priceCache       = new WeakMap();
 
     // ─── CSS ─────────────────────────────────────────────────────────────────────
     const style = document.createElement('style');
@@ -228,6 +231,12 @@
             animation: pf-spin 0.7s linear infinite;
             vertical-align: middle; margin-right: 5px;
         }
+
+        /* ── Skip layout/paint for off-screen product cards ── */
+        .box.browsingitem.js-box {
+            content-visibility: auto;
+            contain-intrinsic-size: auto 420px;
+        }
     `;
     document.head.appendChild(style);
 
@@ -308,9 +317,9 @@
             minDiscount = value;
             save(STORAGE.minDiscount, minDiscount);
             renderDiscountPresets();
-            applyFilter();
+            const shown = applyFilter();
             applyPriceSort();
-            updateBubble();
+            updateBubble(shown);
         });
         presetsEl.appendChild(btn);
     });
@@ -405,6 +414,8 @@
     // Always uses the true original (struck-through) price as the base so that
     // combined discounts (e.g. Benefit / Black Friday + coupon) are calculated correctly.
     function getCouponDiscount(product) {
+        if (discountCache.has(product)) return discountCache.get(product);
+
         // True original: the struck-through price shown on the card, e.g. "49 986,-"
         const trueOriginal = parsePrice(
             product.querySelector('.ads-pb__original-price--strike, .js-compare-price')?.textContent
@@ -448,27 +459,32 @@
             }
         }
 
+        discountCache.set(product, bestDiscount);
         return bestDiscount;
     }
 
     function applyFilter() {
-        const products = document.querySelectorAll('.box.browsingitem.js-box');
+        const products = document.querySelectorAll(PRODUCT_SELECTOR);
         const total = products.length;
 
         if (!filteringEnabled) {
-            products.forEach(p => { p.style.display = ''; });
+            products.forEach(p => {
+                if (p.style.display !== '') p.style.display = '';
+            });
             updateCount(null, total);
-            return;
+            return total;
         }
 
         let shown = 0;
         products.forEach(product => {
             const discount = getCouponDiscount(product);
             const match = discount !== null && discount >= minDiscount;
-            product.style.display = match ? '' : 'none';
+            const targetDisplay = match ? '' : 'none';
+            if (product.style.display !== targetDisplay) product.style.display = targetDisplay;
             if (match) shown++;
         });
         updateCount(shown, total);
+        return shown;
     }
 
     function updateCount(shown, total) {
@@ -481,14 +497,16 @@
         countEl.className = shown === 0 ? 'no-results' : 'has-results';
     }
 
-    function updateBubble() {
+    function updateBubble(shownCount) {
         const isSortActive = currentSortMode !== 0;
         const active = filteringEnabled || isSortActive;
 
         bubble.classList.toggle('active', active);
         if (active) {
-            const shown = Array.from(document.querySelectorAll('.box.browsingitem.js-box'))
-                .filter(p => p.style.display !== 'none').length;
+            const shown = typeof shownCount === 'number'
+                ? shownCount
+                : Array.from(document.querySelectorAll(PRODUCT_SELECTOR))
+                    .filter(p => p.style.display !== 'none').length;
             bubbleBadge.textContent = shown;
         }
     }
@@ -513,44 +531,55 @@
         toggleSortBtn.classList.toggle('pf-btn-active', currentSortMode !== 0);
     }
 
+    function getEffectivePrice(el) {
+        if (priceCache.has(el)) return priceCache.get(el);
+
+        let price = 0;
+        // Priority 1: classic coupon block price
+        const couponPriceEl = el.querySelector('.coupon-block__price');
+        if (couponPriceEl) {
+            const val = parsePrice(couponPriceEl.textContent);
+            if (!isNaN(val)) price = val;
+        }
+        // Priority 2: Benefit, AlzaPlus+, Black Friday or campaign discounted price
+        if (!price) {
+            const priceBox = el.querySelector('.ads-pb--benefit, .ads-pb--alza-plus, .ads-pb--black-friday, .ads-pb');
+            if (priceBox) {
+                const val = parsePrice(priceBox.querySelector('.ads-pb__price-value')?.textContent);
+                if (!isNaN(val)) price = val;
+            }
+        }
+        // Priority 3: fall back to standard listed price
+        if (!price) {
+            const mainPriceEl = el.querySelector('.js-price-box__primary-price__value');
+            if (mainPriceEl) {
+                const val = parsePrice(mainPriceEl.textContent);
+                if (!isNaN(val)) price = val;
+            }
+        }
+
+        priceCache.set(el, price);
+        return price;
+    }
+
     function applyPriceSort() {
         if (currentSortMode === 0 || isSorting) return;
         const container = document.getElementById('boxes');
         if (!container) return;
 
         isSorting = true;
-        const products = Array.from(container.querySelectorAll('.box.browsingitem.js-box'));
+        const products = Array.from(container.querySelectorAll(PRODUCT_SELECTOR));
 
-        const getEffectivePrice = (el) => {
-            // Priority 1: classic coupon block price
-            const couponPriceEl = el.querySelector('.coupon-block__price');
-            if (couponPriceEl) {
-                const val = parsePrice(couponPriceEl.textContent);
-                if (!isNaN(val)) return val;
-            }
-            // Priority 2: Benefit, AlzaPlus+, Black Friday or campaign discounted price
-            const priceBox = el.querySelector('.ads-pb--benefit, .ads-pb--alza-plus, .ads-pb--black-friday, .ads-pb');
-            if (priceBox) {
-                const val = parsePrice(priceBox.querySelector('.ads-pb__price-value')?.textContent);
-                if (!isNaN(val)) return val;
-            }
-            // Priority 3: fall back to standard listed price
-            const mainPriceEl = el.querySelector('.js-price-box__primary-price__value');
-            if (mainPriceEl) {
-                const val = parsePrice(mainPriceEl.textContent);
-                if (!isNaN(val)) return val;
-            }
-            return 0;
-        };
+        // Precompute prices once per element (Schwartzian transform) instead of O(N log N) DOM queries
+        const items = products.map(el => ({ el, price: getEffectivePrice(el) }));
+        items.sort((a, b) => currentSortMode === 1 ? a.price - b.price : b.price - a.price);
 
-        products.sort((a, b) => {
-            const priceA = getEffectivePrice(a);
-            const priceB = getEffectivePrice(b);
-            return currentSortMode === 1 ? priceA - priceB : priceB - priceA;
-        });
-
-        // Appending nodes that already exist dynamically updates their DOM positions
-        products.forEach(p => container.appendChild(p));
+        const orderChanged = items.some((item, i) => item.el !== products[i]);
+        if (orderChanged) {
+            const frag = document.createDocumentFragment();
+            items.forEach(item => frag.appendChild(item.el));
+            container.appendChild(frag);
+        }
 
         setTimeout(() => { isSorting = false; }, 50);
     }
@@ -571,9 +600,13 @@
     }
 
     function scrollToLatestVisibleProduct() {
-        const visible = Array.from(document.querySelectorAll('.box.browsingitem.js-box'))
-            .filter(p => p.style.display !== 'none');
-        visible[visible.length - 1]?.scrollIntoView({ behavior: 'instant' });
+        const products = document.querySelectorAll(PRODUCT_SELECTOR);
+        for (let i = products.length - 1; i >= 0; i--) {
+            if (products[i].style.display !== 'none') {
+                products[i].scrollIntoView({ behavior: 'instant' });
+                break;
+            }
+        }
     }
 
     // Only scroll when user has explicitly enabled a scroll mode — use a longer
@@ -584,7 +617,6 @@
     }, 2000);
 
     // ─── Load logic ───────────────────────────────────────────────────────────────
-    const PRODUCT_SELECTOR = '.box.browsingitem.js-box';
     const LOAD_MORE_SELECTOR = '.js-button-more, .button-more, a[class*="button-more"], a[class*="buttonMore"]';
     const WAIT_FOR_PRODUCTS_MS = 8000;
 
@@ -605,7 +637,7 @@
             if (isButtonVisible()) {
                 return document.querySelector(LOAD_MORE_SELECTOR);
             }
-            await new Promise(r => setTimeout(r, 150));
+            await new Promise(r => setTimeout(r, 50));
         }
         return null;
     }
@@ -626,7 +658,9 @@
     // timeout elapses. Resolves with the new count either way.
     function waitForMoreProducts(previousCount, maxWaitMs = WAIT_FOR_PRODUCTS_MS) {
         return new Promise(resolve => {
-            const countNow = () => document.querySelectorAll(PRODUCT_SELECTOR).length;
+            const boxesEl = document.getElementById('boxes');
+            const target = boxesEl || document.body;
+            const countNow = () => target.querySelectorAll(PRODUCT_SELECTOR).length;
             if (countNow() > previousCount) return resolve(countNow());
 
             let done = false;
@@ -640,7 +674,7 @@
             const observer = new MutationObserver(() => {
                 if (countNow() > previousCount) finish();
             });
-            observer.observe(document.body, { childList: true, subtree: true });
+            observer.observe(target, boxesEl ? { childList: true } : { childList: true, subtree: true });
             const timer = setTimeout(finish, maxWaitMs);
         });
     }
@@ -687,7 +721,7 @@
             }
 
             // Brief delay allowing DOM to settle before the next iteration
-            await new Promise(r => setTimeout(r, 350));
+            await new Promise(r => setTimeout(r, 150));
         }
 
         isMultiLoading = false;
@@ -704,10 +738,10 @@
         }
         setTimeout(() => { loadStatus.textContent = ''; }, 3000);
 
-        // Re-apply filter after loading (MutationObserver covers incremental; this covers the final state)
-        applyFilter();
+        // Re-apply filter and sort once after bulk loading finishes
+        const shown = applyFilter();
         applyPriceSort();
-        updateBubble();
+        updateBubble(shown);
     }
 
     // ─── Auto-update check ────────────────────────────────────────────────────────
@@ -752,8 +786,8 @@
     }
 
     // ─── MutationObserver ─────────────────────────────────────────────────────────
-    // Watch #boxes for new product nodes and re-filter. Debounced to avoid
-    // hammering querySelectorAll on every minor DOM mutation.
+    // Watch direct children of #boxes for newly added product cards.
+    // Observing without subtree:true avoids firing on lazy images, stock badges, or tooltips.
     let observerAttached = false;
     function setupMutationObserver() {
         if (observerAttached) return;
@@ -765,11 +799,11 @@
             if (isSorting) return;
             clearTimeout(debounceTimer);
             debounceTimer = setTimeout(() => {
-                applyFilter();
-                applyPriceSort();
-                updateBubble();
+                const shown = applyFilter();
+                if (!isMultiLoading) applyPriceSort();
+                updateBubble(shown);
             }, 200);
-        }).observe(observerTarget, { childList: true, subtree: true });
+        }).observe(observerTarget, { childList: true });
     }
     setupMutationObserver();
 
@@ -814,9 +848,9 @@
         filteringEnabled = !filteringEnabled;
         save(STORAGE.filterEnabled, filteringEnabled ? '1' : '0');
         updateFilterToggle();
-        applyFilter();
+        const shown = applyFilter();
         applyPriceSort();
-        updateBubble();
+        updateBubble(shown);
     });
 
     // Ctrl shortcut — only fires when not typing in an input
@@ -836,9 +870,9 @@
         updateFilterToggle();
         updateScrollUI();
         updateSortUI();
-        applyFilter();
+        const shown = applyFilter();
         applyPriceSort();
-        updateBubble();
+        updateBubble(shown);
         setTimeout(checkForUpdate, 3000);
     }
 
