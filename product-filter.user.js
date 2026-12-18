@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Product Filter
 // @namespace    http://tampermonkey.net/
-// @version      2.5.6
+// @version      2.5.7
 // @description  Filter Alza.cz products by minimum coupon/benefit/AlzaPlus+/Black Friday discount %, with bulk page loading, auto-scroll, and effective coupon price sorting
 // @author       Filip J. & Tomi
 // @match        https://www.alza.cz/*
@@ -14,7 +14,7 @@
     'use strict';
 
     // ─── Constants ───────────────────────────────────────────────────────────────
-    const CURRENT_VERSION = '2.5.6';
+    const CURRENT_VERSION = '2.5.7';
     const RAW_URL = 'https://raw.githubusercontent.com/RouSkiSroup/productFilter/main/product-filter.user.js';
     const PRODUCT_SELECTOR = '.box.browsingitem.js-box';
     const STORAGE = {
@@ -23,6 +23,7 @@
         pages:         'pf_pages',
         minimized:     'pf_minimized',
         sortMode:      'pf_sort_mode',
+        fastLoad:      'pf_fast_load',
     };
     const DISCOUNT_PRESETS = [0, 10, 20, 30, 40, 50];  // 0 = "Any discount"
 
@@ -31,6 +32,7 @@
     let autoScrollMode   = 0;       // 0=off, 1=top, 2=latest
     let currentSortMode  = 0;       // 0=off/default, 1=cheapest first, 2=expensive first
     let filteringEnabled = false;
+    let fastLoadEnabled  = false;
     let multiLoadPages   = 5;
     let isMultiLoading   = false;
     let stopRequested    = false;
@@ -178,8 +180,8 @@
         /* ── Scroll button ── */
         #pf-toggle-scroll { width: 100%; margin-bottom: 6px; }
 
-        /* ── Sort button ── */
-        #pf-toggle-sort { width: 100%; margin-bottom: 6px; }
+        /* ── Sort & Fast Load buttons ── */
+        #pf-toggle-sort, #pf-toggle-fast { width: 100%; margin-bottom: 6px; }
 
         /* ── Multi-load row ── */
         .pf-multiload-row {
@@ -288,6 +290,7 @@
                 <button class="pf-btn" id="pf-load-one">📄 Load 1 Page &nbsp;<span style="color:#475569;font-weight:400;">(Ctrl)</span></button>
                 <button class="pf-btn" id="pf-toggle-scroll">↕ Scroll: Off</button>
                 <button class="pf-btn" id="pf-toggle-sort">⚖ Sort: Default</button>
+                <button class="pf-btn" id="pf-toggle-fast" title="Fetches pages in background & skips non-matching cards in DOM">⚡ Fast Load: OFF</button>
 
                 <hr class="pf-divider"/>
 
@@ -316,6 +319,7 @@
     const loadManyBtn      = document.getElementById('pf-load-many');
     const toggleScrollBtn  = document.getElementById('pf-toggle-scroll');
     const toggleSortBtn    = document.getElementById('pf-toggle-sort');
+    const toggleFastBtn    = document.getElementById('pf-toggle-fast');
     const stopBtn          = document.getElementById('pf-stop');
     const stopRow          = document.getElementById('pf-stop-row');
     const countEl          = document.getElementById('pf-count');
@@ -392,6 +396,7 @@
         updateLoadManyLabel();
 
         filteringEnabled = localStorage.getItem(STORAGE.filterEnabled) === '1';
+        fastLoadEnabled  = localStorage.getItem(STORAGE.fastLoad) === '1';
 
         currentSortMode = parseInt(localStorage.getItem(STORAGE.sortMode) || '0', 10);
         if (!Number.isFinite(currentSortMode) || currentSortMode < 0 || currentSortMode > 3) currentSortMode = 0;
@@ -738,6 +743,111 @@
         });
     }
 
+    function updateFastLoadUI() {
+        toggleFastBtn.textContent = fastLoadEnabled ? '⚡ Fast Load: ON' : '⚡ Fast Load: OFF';
+        toggleFastBtn.classList.toggle('pf-btn-active', fastLoadEnabled);
+    }
+
+    async function runFastMultiLoad(loadAll, targetLabel) {
+        const boxes = document.getElementById('boxes');
+        const liveBtn = document.querySelector(LOAD_MORE_SELECTOR);
+        const startHref = liveBtn?.getAttribute('href');
+        if (!boxes || !startHref) {
+            return { reachedEnd: !liveBtn, errorMsg: null, kept: 0, skipped: 0 };
+        }
+
+        let nextUrl = new URL(startHref, location.href).href;
+        let reachedEnd = false;
+        let errorMsg = null;
+        let kept = 0;
+        let skipped = 0;
+        const parser = new DOMParser();
+
+        while (!stopRequested && (loadAll || currentLoadedPages < multiLoadPages)) {
+            if (!nextUrl) {
+                reachedEnd = true;
+                break;
+            }
+
+            let resp;
+            try {
+                resp = await fetch(nextUrl, { credentials: 'same-origin' });
+            } catch {
+                errorMsg = `⚠ Network error after ${currentLoadedPages} pages`;
+                break;
+            }
+
+            if (!resp.ok) {
+                errorMsg = `⚠ Stopped (HTTP ${resp.status}) after ${currentLoadedPages} pages`;
+                break;
+            }
+
+            const html = await resp.text();
+            if (stopRequested) break;
+
+            const doc = parser.parseFromString(html, 'text/html');
+            const parsedBoxes = doc.querySelectorAll(PRODUCT_SELECTOR);
+            if (parsedBoxes.length === 0) {
+                reachedEnd = true;
+                break;
+            }
+
+            const frag = document.createDocumentFragment();
+            parsedBoxes.forEach(box => {
+                const imported = document.importNode(box, true);
+                if (filteringEnabled) {
+                    const discount = getCouponDiscount(imported);
+                    if (discount !== null && discount >= minDiscount) {
+                        frag.appendChild(imported);
+                        kept++;
+                    } else {
+                        skipped++;
+                    }
+                } else {
+                    frag.appendChild(imported);
+                    kept++;
+                }
+            });
+
+            if (frag.childNodes.length > 0) {
+                boxes.appendChild(frag);
+            }
+
+            const nextBtn = doc.querySelector(LOAD_MORE_SELECTOR);
+            const nextHref = nextBtn?.getAttribute('href');
+            nextUrl = nextHref ? new URL(nextHref, nextUrl).href : null;
+
+            // Keep live "Load 1 Page" button synced with the last fetched page
+            if (liveBtn) {
+                if (nextUrl) {
+                    liveBtn.setAttribute('href', nextUrl);
+                    const nextLabel = nextBtn.textContent?.trim();
+                    if (nextLabel) {
+                        const span = liveBtn.querySelector('span');
+                        if (span) span.textContent = nextLabel;
+                    }
+                } else {
+                    liveBtn.style.display = 'none';
+                }
+            }
+
+            currentLoadedPages++;
+            loadStatus.textContent = filteringEnabled
+                ? `⚡ ${currentLoadedPages} / ${targetLabel} (${kept} kept, ${skipped} skipped)`
+                : `⚡ Loading: ${currentLoadedPages} / ${targetLabel}`;
+
+            if (!nextUrl) {
+                reachedEnd = true;
+                break;
+            }
+
+            // Safe sequential pacing to avoid triggering Cloudflare rate limits
+            await new Promise(r => setTimeout(r, 120));
+        }
+
+        return { reachedEnd, errorMsg, kept, skipped };
+    }
+
     async function runMultiLoad() {
         if (isMultiLoading) return;
         isMultiLoading = true;
@@ -753,34 +863,43 @@
         loadStatus.textContent = `Loading: 0 / ${targetLabel}`;
 
         let reachedEnd = false;
-        while (!stopRequested && (loadAll || currentLoadedPages < multiLoadPages)) {
-            // Wait up to 3s for the load button to be ready (Alza temporarily hides it while updating)
-            const btn = await waitForButtonReady(3000);
-            if (!btn) {
-                reachedEnd = true;
-                break;
-            }
+        let errorMsg = null;
+        let fastStats = null;
 
-            const before = document.querySelectorAll(PRODUCT_SELECTOR).length;
-            btn.click();
-
-            const after = await waitForMoreProducts(before);
-            if (stopRequested) break;
-
-            if (after === before) {
-                // If count didn't grow, wait briefly and check if button is truly gone
-                await new Promise(r => setTimeout(r, 600));
-                if (!isButtonVisible()) {
+        if (fastLoadEnabled) {
+            fastStats = await runFastMultiLoad(loadAll, targetLabel);
+            reachedEnd = fastStats.reachedEnd;
+            errorMsg = fastStats.errorMsg;
+        } else {
+            while (!stopRequested && (loadAll || currentLoadedPages < multiLoadPages)) {
+                // Wait up to 3s for the load button to be ready (Alza temporarily hides it while updating)
+                const btn = await waitForButtonReady(3000);
+                if (!btn) {
                     reachedEnd = true;
                     break;
                 }
-            } else {
-                currentLoadedPages++;
-                loadStatus.textContent = `Loading: ${currentLoadedPages} / ${targetLabel}`;
-            }
 
-            // Brief delay allowing DOM to settle before the next iteration
-            await new Promise(r => setTimeout(r, 150));
+                const before = document.querySelectorAll(PRODUCT_SELECTOR).length;
+                btn.click();
+
+                const after = await waitForMoreProducts(before);
+                if (stopRequested) break;
+
+                if (after === before) {
+                    // If count didn't grow, wait briefly and check if button is truly gone
+                    await new Promise(r => setTimeout(r, 600));
+                    if (!isButtonVisible()) {
+                        reachedEnd = true;
+                        break;
+                    }
+                } else {
+                    currentLoadedPages++;
+                    loadStatus.textContent = `Loading: ${currentLoadedPages} / ${targetLabel}`;
+                }
+
+                // Brief delay allowing DOM to settle before the next iteration
+                await new Promise(r => setTimeout(r, 150));
+            }
         }
 
         isMultiLoading = false;
@@ -788,14 +907,20 @@
         loadManyBtn.textContent = loadAll ? 'Load All Pages' : 'Load Multiple Pages';
         stopRow.style.display = 'none';
 
-        if (stopRequested) {
+        if (errorMsg) {
+            loadStatus.textContent = errorMsg;
+        } else if (stopRequested) {
             loadStatus.textContent = `⏹ Stopped after ${currentLoadedPages} pages`;
         } else if (reachedEnd) {
-            loadStatus.textContent = `✓ Loaded ${currentLoadedPages} pages (end reached)`;
+            loadStatus.textContent = fastStats && filteringEnabled
+                ? `✓ ${currentLoadedPages} pages (end, ${fastStats.kept} kept)`
+                : `✓ Loaded ${currentLoadedPages} pages (end reached)`;
         } else {
-            loadStatus.textContent = `✓ Loaded ${currentLoadedPages} pages`;
+            loadStatus.textContent = fastStats && filteringEnabled
+                ? `✓ ${currentLoadedPages} pages (${fastStats.kept} kept, ${fastStats.skipped} skipped)`
+                : `✓ Loaded ${currentLoadedPages} pages`;
         }
-        setTimeout(() => { loadStatus.textContent = ''; }, 3000);
+        setTimeout(() => { loadStatus.textContent = ''; }, errorMsg ? 5000 : 3500);
 
         // Re-apply filter and sort once after bulk loading finishes
         const shown = applyFilter();
@@ -929,6 +1054,12 @@
         applyPriceSort();
     });
 
+    toggleFastBtn.addEventListener('click', () => {
+        fastLoadEnabled = !fastLoadEnabled;
+        save(STORAGE.fastLoad, fastLoadEnabled ? '1' : '0');
+        updateFastLoadUI();
+    });
+
     toggleFilter.addEventListener('click', () => {
         filteringEnabled = !filteringEnabled;
         save(STORAGE.filterEnabled, filteringEnabled ? '1' : '0');
@@ -955,6 +1086,7 @@
         updateFilterToggle();
         updateScrollUI();
         updateSortUI();
+        updateFastLoadUI();
         const shown = applyFilter();
         applyPriceSort();
         updateBubble(shown);
