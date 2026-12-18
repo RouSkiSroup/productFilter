@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Product Filter
 // @namespace    http://tampermonkey.net/
-// @version      2.5.7
-// @description  Filter Alza.cz products by minimum coupon/benefit/AlzaPlus+/Black Friday discount %, with bulk page loading, auto-scroll, and effective coupon price sorting
+// @version      2.5.8
+// @description  Filter Alza.cz products by minimum coupon/benefit/AlzaPlus+/Black Friday discount % and keywords, with bulk page loading, auto-scroll, and sorting
 // @author       Filip J. & Tomi
 // @match        https://www.alza.cz/*
 // @updateURL    https://raw.githubusercontent.com/RouSkiSroup/productFilter/main/product-filter.user.js
@@ -14,7 +14,7 @@
     'use strict';
 
     // ─── Constants ───────────────────────────────────────────────────────────────
-    const CURRENT_VERSION = '2.5.7';
+    const CURRENT_VERSION = '2.5.8';
     const RAW_URL = 'https://raw.githubusercontent.com/RouSkiSroup/productFilter/main/product-filter.user.js';
     const PRODUCT_SELECTOR = '.box.browsingitem.js-box';
     const STORAGE = {
@@ -24,6 +24,8 @@
         minimized:     'pf_minimized',
         sortMode:      'pf_sort_mode',
         fastLoad:      'pf_fast_load',
+        includeWords:  'pf_include_words',
+        excludeWords:  'pf_exclude_words',
     };
     const DISCOUNT_PRESETS = [0, 10, 20, 30, 40, 50];  // 0 = "Any discount"
 
@@ -38,8 +40,11 @@
     let stopRequested    = false;
     let currentLoadedPages = 0;
     let isSorting        = false;
+    let includeTerms     = [];
+    let excludeTerms     = [];
     const discountCache    = new WeakMap();
     const priceCache       = new WeakMap();
+    const textCache        = new WeakMap();
     const badgeRendered    = new WeakSet();
 
     // ─── CSS ─────────────────────────────────────────────────────────────────────
@@ -153,6 +158,17 @@
             background: linear-gradient(135deg, #6366f1, #8b5cf6);
             color: #fff; border-color: transparent;
         }
+        .pf-text-filters {
+            display: flex; flex-direction: column; gap: 5px; margin-top: 8px;
+        }
+        .pf-text-input {
+            width: 100%; box-sizing: border-box; padding: 6px 8px;
+            background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.16);
+            border-radius: 7px; color: #f1f5f9; font-size: 12px; outline: none;
+            user-select: text;
+        }
+        .pf-text-input:focus { border-color: #818cf8; }
+        .pf-text-input::placeholder { color: #64748b; }
 
         /* ── Divider ── */
         .pf-divider { border: none; border-top: 1px solid rgba(255,255,255,0.08); margin: 10px 0; }
@@ -282,6 +298,10 @@
             <div id="pf-filter-section">
                 <label class="pf-label">Minimum discount</label>
                 <div id="pf-discount-presets"></div>
+                <div class="pf-text-filters">
+                    <input type="text" class="pf-text-input" id="pf-include-input" placeholder="Include (e.g. usb-c, samsung)" title="Show only products matching any comma-separated keyword"/>
+                    <input type="text" class="pf-text-input" id="pf-exclude-input" placeholder="Exclude (e.g. pouzdro, fólie)" title="Hide products matching any comma-separated keyword"/>
+                </div>
             </div>
 
             <div id="pf-load-section">
@@ -310,6 +330,8 @@
 
     // ─── Element refs ─────────────────────────────────────────────────────────────
     const presetsEl        = document.getElementById('pf-discount-presets');
+    const includeInput     = document.getElementById('pf-include-input');
+    const excludeInput     = document.getElementById('pf-exclude-input');
     const filterSection    = document.getElementById('pf-filter-section');
     const loadSection      = document.getElementById('pf-load-section');
     const loadStatus       = document.getElementById('pf-load-status');
@@ -400,6 +422,13 @@
 
         currentSortMode = parseInt(localStorage.getItem(STORAGE.sortMode) || '0', 10);
         if (!Number.isFinite(currentSortMode) || currentSortMode < 0 || currentSortMode > 3) currentSortMode = 0;
+
+        const savedInclude = localStorage.getItem(STORAGE.includeWords) || '';
+        const savedExclude = localStorage.getItem(STORAGE.excludeWords) || '';
+        includeInput.value = savedInclude;
+        excludeInput.value = savedExclude;
+        includeTerms = parseTerms(savedInclude);
+        excludeTerms = parseTerms(savedExclude);
 
         const minimized = localStorage.getItem(STORAGE.minimized);
         if (minimized === '0') {
@@ -513,6 +542,35 @@
         return bestDiscount;
     }
 
+    function normalizeText(str) {
+        return str.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    }
+
+    function parseTerms(raw) {
+        return raw.split(',').map(s => normalizeText(s.trim())).filter(Boolean);
+    }
+
+    function getProductText(product) {
+        if (textCache.has(product)) return textCache.get(product);
+        const name = product.querySelector('.name, .js-box-link')?.textContent || '';
+        const desc = product.querySelector('.Description')?.textContent || '';
+        const text = normalizeText(`${name} ${desc}`);
+        textCache.set(product, text);
+        return text;
+    }
+
+    function matchesProduct(product) {
+        const discount = getCouponDiscount(product);
+        if (discount === null || discount < minDiscount) return false;
+
+        if (includeTerms.length > 0 || excludeTerms.length > 0) {
+            const text = getProductText(product);
+            if (includeTerms.length > 0 && !includeTerms.some(t => text.includes(t))) return false;
+            if (excludeTerms.length > 0 && excludeTerms.some(t => text.includes(t))) return false;
+        }
+        return true;
+    }
+
     function applyFilter() {
         const products = document.querySelectorAll(PRODUCT_SELECTOR);
         const total = products.length;
@@ -527,8 +585,7 @@
 
         let shown = 0;
         products.forEach(product => {
-            const discount = getCouponDiscount(product);
-            const match = discount !== null && discount >= minDiscount;
+            const match = matchesProduct(product);
             const targetDisplay = match ? '' : 'none';
             if (product.style.display !== targetDisplay) product.style.display = targetDisplay;
             if (match) shown++;
@@ -748,17 +805,35 @@
         toggleFastBtn.classList.toggle('pf-btn-active', fastLoadEnabled);
     }
 
+    function getNextPageUrl(rootDoc, baseUrl) {
+        // Prefer #pagerbottom .next — Alza's .js-button-more sometimes has a dummy href like "1-p2.htm"
+        const pagerNext = rootDoc.querySelector('#pagerbottom a.next, #pagerbottom a[class*="next"]');
+        if (pagerNext && !pagerNext.classList.contains('disabled')) {
+            const href = pagerNext.getAttribute('href');
+            if (href && !href.startsWith('javascript:') && href !== '#') {
+                return { url: new URL(href, baseUrl).href, label: null };
+            }
+        }
+        const moreBtn = rootDoc.querySelector(LOAD_MORE_SELECTOR);
+        const moreHref = moreBtn?.getAttribute('href');
+        if (moreHref && !moreHref.startsWith('javascript:') && moreHref !== '#') {
+            return { url: new URL(moreHref, baseUrl).href, label: moreBtn.textContent?.trim() || null };
+        }
+        return { url: null, label: null };
+    }
+
     async function runFastMultiLoad(loadAll, targetLabel) {
         const boxes = document.getElementById('boxes');
         const liveBtn = document.querySelector(LOAD_MORE_SELECTOR);
-        const startHref = liveBtn?.getAttribute('href');
-        if (!boxes || !startHref) {
-            return { reachedEnd: !liveBtn, errorMsg: null, kept: 0, skipped: 0 };
+        const startInfo = getNextPageUrl(document, location.href);
+        if (!boxes || !startInfo.url) {
+            return { reachedEnd: !liveBtn, errorMsg: null, fallbackToClick: Boolean(liveBtn), kept: 0, skipped: 0 };
         }
 
-        let nextUrl = new URL(startHref, location.href).href;
+        let nextUrl = startInfo.url;
         let reachedEnd = false;
         let errorMsg = null;
+        let fallbackToClick = false;
         let kept = 0;
         let skipped = 0;
         const parser = new DOMParser();
@@ -774,6 +849,12 @@
                 resp = await fetch(nextUrl, { credentials: 'same-origin' });
             } catch {
                 errorMsg = `⚠ Network error after ${currentLoadedPages} pages`;
+                break;
+            }
+
+            if (resp.status === 404) {
+                // If Alza's static next URL returns 404, seamlessly fall back to native button clicking
+                fallbackToClick = true;
                 break;
             }
 
@@ -796,8 +877,7 @@
             parsedBoxes.forEach(box => {
                 const imported = document.importNode(box, true);
                 if (filteringEnabled) {
-                    const discount = getCouponDiscount(imported);
-                    if (discount !== null && discount >= minDiscount) {
+                    if (matchesProduct(imported)) {
                         frag.appendChild(imported);
                         kept++;
                     } else {
@@ -813,15 +893,14 @@
                 boxes.appendChild(frag);
             }
 
-            const nextBtn = doc.querySelector(LOAD_MORE_SELECTOR);
-            const nextHref = nextBtn?.getAttribute('href');
-            nextUrl = nextHref ? new URL(nextHref, nextUrl).href : null;
+            const nextInfo = getNextPageUrl(doc, nextUrl);
+            nextUrl = nextInfo.url;
 
             // Keep live "Load 1 Page" button synced with the last fetched page
             if (liveBtn) {
                 if (nextUrl) {
                     liveBtn.setAttribute('href', nextUrl);
-                    const nextLabel = nextBtn.textContent?.trim();
+                    const nextLabel = doc.querySelector(LOAD_MORE_SELECTOR)?.textContent?.trim();
                     if (nextLabel) {
                         const span = liveBtn.querySelector('span');
                         if (span) span.textContent = nextLabel;
@@ -845,7 +924,7 @@
             await new Promise(r => setTimeout(r, 120));
         }
 
-        return { reachedEnd, errorMsg, kept, skipped };
+        return { reachedEnd, errorMsg, fallbackToClick, kept, skipped };
     }
 
     async function runMultiLoad() {
@@ -870,7 +949,8 @@
             fastStats = await runFastMultiLoad(loadAll, targetLabel);
             reachedEnd = fastStats.reachedEnd;
             errorMsg = fastStats.errorMsg;
-        } else {
+        }
+        if (!fastLoadEnabled || fastStats?.fallbackToClick) {
             while (!stopRequested && (loadAll || currentLoadedPages < multiLoadPages)) {
                 // Wait up to 3s for the load button to be ready (Alza temporarily hides it while updating)
                 const btn = await waitForButtonReady(3000);
@@ -1059,6 +1139,22 @@
         save(STORAGE.fastLoad, fastLoadEnabled ? '1' : '0');
         updateFastLoadUI();
     });
+
+    let textFilterTimer = null;
+    function onTextFilterChange() {
+        clearTimeout(textFilterTimer);
+        textFilterTimer = setTimeout(() => {
+            includeTerms = parseTerms(includeInput.value);
+            excludeTerms = parseTerms(excludeInput.value);
+            save(STORAGE.includeWords, includeInput.value);
+            save(STORAGE.excludeWords, excludeInput.value);
+            const shown = applyFilter();
+            applyPriceSort();
+            updateBubble(shown);
+        }, 150);
+    }
+    includeInput.addEventListener('input', onTextFilterChange);
+    excludeInput.addEventListener('input', onTextFilterChange);
 
     toggleFilter.addEventListener('click', () => {
         filteringEnabled = !filteringEnabled;
