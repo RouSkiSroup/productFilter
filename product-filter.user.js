@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Product Filter
 // @namespace    http://tampermonkey.net/
-// @version      2.5.5
+// @version      2.5.6
 // @description  Filter Alza.cz products by minimum coupon/benefit/AlzaPlus+/Black Friday discount %, with bulk page loading, auto-scroll, and effective coupon price sorting
 // @author       Filip J. & Tomi
 // @match        https://www.alza.cz/*
@@ -14,7 +14,7 @@
     'use strict';
 
     // ─── Constants ───────────────────────────────────────────────────────────────
-    const CURRENT_VERSION = '2.5.5';
+    const CURRENT_VERSION = '2.5.6';
     const RAW_URL = 'https://raw.githubusercontent.com/RouSkiSroup/productFilter/main/product-filter.user.js';
     const PRODUCT_SELECTOR = '.box.browsingitem.js-box';
     const STORAGE = {
@@ -38,6 +38,7 @@
     let isSorting        = false;
     const discountCache    = new WeakMap();
     const priceCache       = new WeakMap();
+    const badgeRendered    = new WeakSet();
 
     // ─── CSS ─────────────────────────────────────────────────────────────────────
     const style = document.createElement('style');
@@ -237,6 +238,20 @@
             content-visibility: auto;
             contain-intrinsic-size: auto 420px;
         }
+
+        /* ── Real combined discount badge ── */
+        .pf-real-badge {
+            display: inline-block;
+            margin-top: 4px;
+            padding: 2px 7px;
+            border-radius: 6px;
+            background: linear-gradient(135deg, #4f46e5, #7c3aed);
+            color: #fff;
+            font-size: 11px;
+            font-weight: 700;
+            line-height: 1.4;
+            letter-spacing: 0.2px;
+        }
     `;
     document.head.appendChild(style);
 
@@ -379,6 +394,7 @@
         filteringEnabled = localStorage.getItem(STORAGE.filterEnabled) === '1';
 
         currentSortMode = parseInt(localStorage.getItem(STORAGE.sortMode) || '0', 10);
+        if (!Number.isFinite(currentSortMode) || currentSortMode < 0 || currentSortMode > 3) currentSortMode = 0;
 
         const minimized = localStorage.getItem(STORAGE.minimized);
         if (minimized === '0') {
@@ -405,6 +421,31 @@
         return digits ? parseInt(digits, 10) : NaN;
     }
 
+    function formatPrice(value) {
+        return value.toString().replace(/\B(?=(\d{3})+(?!\d))/g, '\u00a0') + ',-';
+    }
+
+    function renderRealDiscountBadge(product, bestDiscount, badgeDiscount, hasCoupon) {
+        if (badgeRendered.has(product)) return;
+        badgeRendered.add(product);
+
+        // Show badge when a coupon is present or the real combined discount differs meaningfully from the header badge
+        const shouldShow = bestDiscount !== null && bestDiscount > 0
+            && (hasCoupon || (badgeDiscount !== null && Math.abs(bestDiscount - badgeDiscount) >= 2));
+        if (!shouldShow) return;
+
+        const target = product.querySelector('.price__price-box-wrapper, .price');
+        if (!target || target.querySelector('.pf-real-badge')) return;
+
+        const effectivePrice = getEffectivePrice(product);
+        const badge = document.createElement('div');
+        badge.className = 'pf-real-badge';
+        badge.textContent = effectivePrice > 0
+            ? `Reálně −${bestDiscount} % (${formatPrice(effectivePrice)})`
+            : `Reálně −${bestDiscount} %`;
+        target.appendChild(badge);
+    }
+
     // Returns the best available discount % for a product card, or null if none.
     // Handles four price box types:
     //   1. Coupon block             (.coupon-block__price)
@@ -422,6 +463,8 @@
         );
 
         let bestDiscount = null;
+        let hasCoupon = false;
+        let badgeDiscount = null;
 
         // Type 1: classic coupon block — use coupon price vs true original
         const couponPrice = parsePrice(product.querySelector('.coupon-block__price')?.textContent);
@@ -432,6 +475,7 @@
                 : parsePrice(product.querySelector('.js-price-box__primary-price__value')?.textContent);
             if (isFinite(base) && base > 0 && couponPrice < base) {
                 bestDiscount = Math.round((base - couponPrice) / base * 100);
+                hasCoupon = true;
             }
         }
 
@@ -441,7 +485,7 @@
             // Check for explicit badge percentage in header (e.g. "BLACK FRIDAY -38 %")
             const headerText = priceBox.querySelector('.ads-pb__header')?.textContent;
             const badgeMatch = headerText ? headerText.match(/-(\d+)\s*%/) : null;
-            const badgeDiscount = badgeMatch ? parseInt(badgeMatch[1], 10) : null;
+            badgeDiscount = badgeMatch ? parseInt(badgeMatch[1], 10) : null;
 
             // Check calculated percentage from discounted vs original price
             const discounted = parsePrice(priceBox.querySelector('.ads-pb__price-value')?.textContent);
@@ -460,6 +504,7 @@
         }
 
         discountCache.set(product, bestDiscount);
+        renderRealDiscountBadge(product, bestDiscount, badgeDiscount, hasCoupon);
         return bestDiscount;
     }
 
@@ -524,7 +569,12 @@
     }
 
     // ─── Sort logic ───────────────────────────────────────────────────────────────
-    const SORT_LABELS = ['⚖ Sort: Default', '⚖ Sort: Cheapest First', '⚖ Sort: Expensive First'];
+    const SORT_LABELS = [
+        '⚖ Sort: Default',
+        '⚖ Sort: Cheapest First',
+        '⚖ Sort: Expensive First',
+        '⚖ Sort: Biggest Discount',
+    ];
 
     function updateSortUI() {
         toggleSortBtn.textContent = SORT_LABELS[currentSortMode];
@@ -570,9 +620,18 @@
         isSorting = true;
         const products = Array.from(container.querySelectorAll(PRODUCT_SELECTOR));
 
-        // Precompute prices once per element (Schwartzian transform) instead of O(N log N) DOM queries
-        const items = products.map(el => ({ el, price: getEffectivePrice(el) }));
-        items.sort((a, b) => currentSortMode === 1 ? a.price - b.price : b.price - a.price);
+        // Precompute sort keys once per element (Schwartzian transform) instead of O(N log N) DOM queries
+        const items = products.map(el => ({
+            el,
+            price: getEffectivePrice(el),
+            discount: currentSortMode === 3 ? (getCouponDiscount(el) ?? -1) : 0,
+        }));
+
+        if (currentSortMode === 3) {
+            items.sort((a, b) => (b.discount - a.discount) || (a.price - b.price));
+        } else {
+            items.sort((a, b) => currentSortMode === 1 ? a.price - b.price : b.price - a.price);
+        }
 
         const orderChanged = items.some((item, i) => item.el !== products[i]);
         if (orderChanged) {
@@ -786,26 +845,52 @@
     }
 
     // ─── MutationObserver ─────────────────────────────────────────────────────────
-    // Watch direct children of #boxes for newly added product cards.
-    // Observing without subtree:true avoids firing on lazy images, stock badges, or tooltips.
-    let observerAttached = false;
+    // Watch direct children of #boxes for newly added product cards, and watch
+    // #boxes's parent so we automatically re-attach if Alza swaps #boxes on filter change.
+    let observedBoxes = null;
+    let boxesObserver = null;
+    let parentObserver = null;
+    let observedParent = null;
+
     function setupMutationObserver() {
-        if (observerAttached) return;
-        const observerTarget = document.querySelector('#boxes');
-        if (!observerTarget) return;
-        observerAttached = true;
-        let debounceTimer = null;
-        new MutationObserver(() => {
-            if (isSorting) return;
-            clearTimeout(debounceTimer);
-            debounceTimer = setTimeout(() => {
-                const shown = applyFilter();
-                if (!isMultiLoading) applyPriceSort();
-                updateBubble(shown);
-            }, 200);
-        }).observe(observerTarget, { childList: true });
+        const boxes = document.querySelector('#boxes');
+        if (!boxes) return;
+
+        if (boxes !== observedBoxes) {
+            if (boxesObserver) boxesObserver.disconnect();
+            observedBoxes = boxes;
+            let debounceTimer = null;
+            boxesObserver = new MutationObserver(() => {
+                if (isSorting) return;
+                clearTimeout(debounceTimer);
+                debounceTimer = setTimeout(() => {
+                    const shown = applyFilter();
+                    if (!isMultiLoading) applyPriceSort();
+                    updateBubble(shown);
+                }, 200);
+            });
+            boxesObserver.observe(boxes, { childList: true });
+        }
+
+        const parent = boxes.parentElement;
+        if (parent && parent !== observedParent) {
+            if (parentObserver) parentObserver.disconnect();
+            observedParent = parent;
+            parentObserver = new MutationObserver(() => {
+                const currentBoxes = document.querySelector('#boxes');
+                if (currentBoxes && currentBoxes !== observedBoxes) {
+                    setupMutationObserver();
+                    const shown = applyFilter();
+                    if (!isMultiLoading) applyPriceSort();
+                    updateBubble(shown);
+                }
+            });
+            parentObserver.observe(parent, { childList: true });
+        }
     }
     setupMutationObserver();
+    window.addEventListener('hashchange', () => setTimeout(setupMutationObserver, 300));
+    window.addEventListener('popstate', () => setTimeout(setupMutationObserver, 300));
 
     // ─── Event listeners ──────────────────────────────────────────────────────────
     bubble.addEventListener('click', () => {
@@ -838,7 +923,7 @@
     });
 
     toggleSortBtn.addEventListener('click', () => {
-        currentSortMode = (currentSortMode + 1) % 3;
+        currentSortMode = (currentSortMode + 1) % 4;
         save(STORAGE.sortMode, currentSortMode);
         updateSortUI();
         applyPriceSort();
